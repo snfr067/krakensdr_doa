@@ -63,6 +63,31 @@ from variables import (
 from pathlib import Path
 import importlib.util
 
+# === 天線排列設定：修改後重新啟動程式 ===
+# 每列依序為 CH0～CH4 的 (x, y, z)，數值單位是間距 d 的倍數。
+# x：左右（右為正）；y：前後（前為正）；z：上下（上為正）。
+# d 沿用網頁設定的天線間距；此處不用填公尺或波長。
+# 預設十字形：CH0 中央、CH1 上、CH2 下、CH3 左、CH4 右。
+ARRAY_POSITIONS_D = np.array([
+    [ 0.0, 0.0,  0.0],  # CH0：中央
+    [ 0.0, 0.0,  1.0],  # CH1：上
+    [ 0.0, 0.0, -1.0],  # CH2：下
+    [-1.0, 0.0,  0.0],  # CH3：左
+    [ 1.0, 0.0,  0.0],  # CH4：右
+], dtype=np.float32)
+
+# 輔助判斷使用的三支天線；接線配置不變時，不用修改。
+# 水平組必須沿 x 軸排列（y、z 相同）；垂直組沿 z 軸（x、y 相同）。
+HORIZONTAL_CHANNELS = [0, 3, 4]
+VERTICAL_CHANNELS = [0, 1, 2]
+
+# 若改回原 L 形，只需將上面的 ARRAY_POSITIONS_D 換成：
+# [[0, 0, 0], [0, 0, 1], [0, 0, 2], [1, 0, 0], [2, 0, 0]]
+# 若改成上橫下直的 T 形，則換成：
+# [[0, 0, 0], [0, 0, -1], [0, 0, -2], [-1, 0, 0], [1, 0, 0]]
+# 以上三種配置皆可沿用上述通道分組，主計算與輔助判斷會共用座標。
+# =====================================
+
 SAVE_DOA_PATH = Path(__file__).resolve().parents[2] / "_ui" / "_web_interface" / "save_doa.py"
 spec = importlib.util.spec_from_file_location("save_doa", SAVE_DOA_PATH)
 save_doa = importlib.util.module_from_spec(spec)
@@ -153,11 +178,8 @@ class SignalProcessor(threading.Thread):
 
         self.DOA_theta = self.DOA_azimuth
 
-        # 5-channel L-shaped array.
-        # Physical layout:
-        # CH2
-        # CH1
-        # CH0  CH3  CH4
+        # 5-channel array; geometry is configured in ARRAY_POSITIONS_D.
+        # Default: CH0 center, CH1 up, CH2 down, CH3 left, CH4 right.
         # Unit: wavelength ratio.
         # Do not lock spacing here. Refresh it later from the latest web GUI setting.
         self.custom_array_x = np.zeros(5, dtype=np.float32)
@@ -1147,22 +1169,10 @@ class SignalProcessor(threading.Thread):
             # Read the latest spacing already updated from the web GUI
             d_2dmusic = np.float32(self.DOA_inter_elem_space)
 
-            # Physical layout:
-            # CH2
-            # CH1
-            # CH0  CH3  CH4
-            self.custom_array_x = np.array(
-                [0.0, 0.0, 0.0, d_2dmusic, 2.0 * d_2dmusic],
-                dtype=np.float32,
-            )
-            self.custom_array_y = np.array(
-                [0.0, 0.0, 0.0, 0.0, 0.0],
-                dtype=np.float32,
-            )
-            self.custom_array_z = np.array(
-                [0.0, d_2dmusic, 2.0 * d_2dmusic, 0.0, 0.0],
-                dtype=np.float32,
-            )
+            # 主計算與輔助判斷共用檔案上方的通道座標。
+            self.custom_array_x = ARRAY_POSITIONS_D[:, 0] * d_2dmusic
+            self.custom_array_y = ARRAY_POSITIONS_D[:, 1] * d_2dmusic
+            self.custom_array_z = ARRAY_POSITIONS_D[:, 2] * d_2dmusic
 
             scanning_vectors = gen_scanning_vectors_2d(
                 M,
@@ -1874,20 +1884,20 @@ def corr_matrix(X: np.ndarray) -> np.ndarray:
 
 def estimate_horizontal_azimuth_hint(processed_signal, doa_inter_elem_space, frq_ratio):
     """
-    Use CH0, CH3, CH4 as a 3-element horizontal ULA
+    Use HORIZONTAL_CHANNELS as a 3-element horizontal ULA
     to estimate the horizontal azimuth hint.
 
     Output angle range: -90 ~ +90 deg
     """
-    # Horizontal arm: CH0, CH3, CH4
-    X = np.ascontiguousarray(processed_signal[[0, 3, 4], :])
+    # Horizontal arm: HORIZONTAL_CHANNELS
+    X = np.ascontiguousarray(processed_signal[HORIZONTAL_CHANNELS, :])
 
     R_h = corr_matrix(X)
 
     azimuths = np.linspace(-90, 90, 181).astype(np.float32)
     d = np.float32(doa_inter_elem_space * frq_ratio)
 
-    x = np.array([0.0, d, 2.0 * d], dtype=np.float32)
+    x = ARRAY_POSITIONS_D[HORIZONTAL_CHANNELS, 0] * d
 
     scanning_vectors = np.zeros((3, azimuths.size), dtype=np.complex64)
     complex_pi = 1j * 2.0 * np.pi
@@ -1924,8 +1934,8 @@ def estimate_lshape_1d_hints(processed_signal, doa_inter_elem_space, frq_ratio, 
     Estimate separated horizontal and vertical 1D MUSIC peaks.
 
     These are validation hints only. The final azimuth/elevation pairing still comes from 2D MUSIC.
-    Horizontal arm: CH0, CH3, CH4
-    Vertical arm:   CH0, CH1, CH2
+    Horizontal arm: HORIZONTAL_CHANNELS
+    Vertical arm:   VERTICAL_CHANNELS
     """
     if processed_signal.shape[0] < 5:
         return [], []
@@ -1937,10 +1947,10 @@ def estimate_lshape_1d_hints(processed_signal, doa_inter_elem_space, frq_ratio, 
     azimuths = np.linspace(-90, 90, 181).astype(np.float32)
     elevations = np.linspace(-90, 90, 181).astype(np.float32)
 
-    # Horizontal arm: CH0, CH3, CH4
-    X_h = np.ascontiguousarray(processed_signal[[0, 3, 4], :])
+    # Horizontal arm: HORIZONTAL_CHANNELS
+    X_h = np.ascontiguousarray(processed_signal[HORIZONTAL_CHANNELS, :])
     R_h = corr_matrix(X_h)
-    x = np.array([0.0, d, 2.0 * d], dtype=np.float32)
+    x = ARRAY_POSITIONS_D[HORIZONTAL_CHANNELS, 0] * d
     sv_h = np.zeros((3, azimuths.size), dtype=np.complex64)
     for i in range(azimuths.size):
         az_rad = np.deg2rad(azimuths[i])
@@ -1949,10 +1959,10 @@ def estimate_lshape_1d_hints(processed_signal, doa_inter_elem_space, frq_ratio, 
     doa_h = DOA_MUSIC(R_h, sv_h, signal_dimension=signal_dimension_1d)
     az_hints = _pick_1d_music_peaks(doa_h, azimuths, expected_sources)
 
-    # Vertical arm: CH0, CH1, CH2
-    X_v = np.ascontiguousarray(processed_signal[[0, 1, 2], :])
+    # Vertical arm: VERTICAL_CHANNELS
+    X_v = np.ascontiguousarray(processed_signal[VERTICAL_CHANNELS, :])
     R_v = corr_matrix(X_v)
-    z = np.array([0.0, d, 2.0 * d], dtype=np.float32)
+    z = ARRAY_POSITIONS_D[VERTICAL_CHANNELS, 2] * d
     sv_v = np.zeros((3, elevations.size), dtype=np.complex64)
     for i in range(elevations.size):
         el_rad = np.deg2rad(elevations[i])
