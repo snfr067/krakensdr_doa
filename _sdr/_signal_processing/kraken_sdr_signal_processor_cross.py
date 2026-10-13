@@ -60,13 +60,66 @@ from variables import (
     status_file_path,
 )
 
-from pathlib import Path
+# Shared sender, using the same deployment path as the L processor.
 import importlib.util
+import subprocess
 
 SAVE_DOA_PATH = Path(__file__).resolve().parents[2] / "_ui" / "_web_interface" / "save_doa.py"
 spec = importlib.util.spec_from_file_location("save_doa", SAVE_DOA_PATH)
 save_doa = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(save_doa)
+
+VERTICAL_DEVICE_IP = "192.168.50.114"
+_cross_role = None
+_cross_role_checked_at = float("-inf")
+
+
+def _detect_cross_direction():
+    """Read all local IPv4 addresses, including secondary interface addresses."""
+    last_error = None
+    for command in ("ip", "/usr/sbin/ip", "/sbin/ip"):
+        try:
+            result = subprocess.run(
+                [command, "-j", "-4", "addr", "show"],
+                capture_output=True, text=True, check=True, timeout=2,
+            )
+            interfaces = json.loads(result.stdout)
+            addresses = {
+                item["local"]
+                for interface in interfaces
+                for item in interface.get("addr_info", [])
+                if item.get("family") == "inet" and item.get("local")
+            }
+            if VERTICAL_DEVICE_IP in addresses:
+                return "V"
+            if any(address != "0.0.0.0" and not address.startswith("127.") for address in addresses):
+                return "H"
+            raise RuntimeError("No non-loopback IPv4 address is ready")
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            last_error = exc
+    raise RuntimeError(f"Cannot detect local IPv4 addresses: {last_error}")
+
+
+def _send_cross_angle(angle):
+    """Refresh the IP role every five seconds; never guess after detection failure."""
+    global _cross_role, _cross_role_checked_at
+    now = time.monotonic()
+    if now - _cross_role_checked_at >= 5.0:
+        old_role = _cross_role
+        _cross_role_checked_at = now
+        try:
+            _cross_role = _detect_cross_direction()
+            if _cross_role != old_role:
+                logging.info("DOA_1D local IP role: %s", _cross_role)
+        except Exception as exc:
+            _cross_role = None
+            logging.warning("DOA_1D output paused: %s", exc)
+    if _cross_role is not None and math.isfinite(float(angle)):
+        try:
+            save_doa.saveDOA_1D(angle, _cross_role)
+        except Exception:
+            logging.exception("DOA_1D send failed")
+
 
 # os.environ['OPENBLAS_NUM_THREADS'] = '4'
 # os.environ['NUMBA_CPU_NAME'] = 'cortex-a72'
@@ -136,32 +189,9 @@ class SignalProcessor(threading.Thread):
         self.DOA_inter_elem_space = 0.5
         self.DOA_ant_alignment = "ULA"
         self.ula_direction = "Both"
-
-        # ===== 2D MUSIC L-SHAPED ARRAY PATCH BEGIN =====
-        self.DOA_2D_MUSIC_enabled = True
-
-        # Azimuth axis. Keep DOA_theta as azimuth axis for old GUI/output compatibility.
-        self.DOA_azimuth = np.linspace(0, 359, 360).astype(np.float32)
-
-        # Elevation axis. For faster Raspberry Pi testing, change this to np.linspace(-60, 60, 121).
-        self.DOA_elevation = np.linspace(-90, 90, 181).astype(np.float32)
-
-        self.DOA_theta = self.DOA_azimuth
-
-        # 5-channel L-shaped array.
-        # Physical layout:
-        # CH2
-        # CH1
-        # CH0  CH3  CH4
-        # Unit: wavelength ratio. d = 0.5 means half-wavelength spacing.
-        d_2dmusic = self.DOA_inter_elem_space
-        self.custom_array_x = np.array([0.0, 0.0, 0.0, d_2dmusic, 2.0 * d_2dmusic], dtype=np.float32)
-        self.custom_array_y = np.array([0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
-        self.custom_array_z = np.array([0.0, d_2dmusic, 2.0 * d_2dmusic, 0.0, 0.0], dtype=np.float32)
-
-        # 2D MUSIC spectrum: elevation x azimuth.
-        self.DOA_2D = np.ones((self.DOA_elevation.size, self.DOA_azimuth.size), dtype=np.complex64)
-        # ===== 2D MUSIC L-SHAPED ARRAY PATCH END =====
+        self.DOA_theta = np.linspace(0, 359, 360)
+        self.custom_array_x = np.array([0.1, 0.2, 0.3, 0.4, 0.5])
+        self.custom_array_y = np.array([0.1, 0.2, 0.3, 0.4, 0.5])
         self.array_offset = 0.0
         self.DOA_expected_num_of_sources = 1
         self.DOA_decorrelation_method = "Off"
@@ -248,7 +278,6 @@ class SignalProcessor(threading.Thread):
         self.doa_max_list = [-1] * self.max_vfos
 
         self.theta_0_list = []
-        self.elevation_0_list = []
         self.freq_list = []
         self.doa_result_log_list = []
         self.confidence_list = []
@@ -524,7 +553,6 @@ class SignalProcessor(threading.Thread):
                             doa_result_log = np.empty(0)
 
                             self.theta_0_list.clear()
-                            self.elevation_0_list.clear()
                             self.freq_list.clear()
                             self.doa_result_log_list.clear()
                             self.max_power_level_list.clear()
@@ -640,24 +668,13 @@ class SignalProcessor(threading.Thread):
                                     # print("IQ DIFFS: " + str(iq_diffs))
                                     # print("IQ DIFFS ANGLE: " + str(np.rad2deg(np.angle(iq_diffs))))
                                     #
-                                    theta_0, elevation_0 = self.estimate_DOA(vfo_channel, self.vfo_freq[i])
+                                    theta_0 = self.estimate_DOA(vfo_channel, self.vfo_freq[i])
 
-                                    # ===== 2D MUSIC UDP INSERT POINT BEGIN =====
-                                    # UDP sending should be inserted here later.
-                                    # Available values:
-                                    #   theta_0          = azimuth angle
-                                    #   elevation_0      = elevation angle
-                                    #   self.vfo_freq[i] = current VFO frequency
-                                    # Example later:
-                                    #   send_udp_2dmusic(theta_0, elevation_0, self.vfo_freq[i])
-                                    logging.info(
-                                        f"[2D-MUSIC] azimuth={theta_0:.2f}, elevation={elevation_0:.2f}, freq={self.vfo_freq[i]}"
-                                    )
-                                    save2DMUSIC(theta_0, elevation_0)
-                                    # ===== 2D MUSIC UDP INSERT POINT END =====
                                     if not numba_isfinite(self.DOA):
                                         logging.error("""Estimated DOA is not finite.""")
                                         continue
+
+                                    _send_cross_angle(theta_0)
 
                                     doa_result_log = DOA_plot_util(self.DOA)
                                     conf_val = calculate_doa_papr(self.DOA)
@@ -671,7 +688,6 @@ class SignalProcessor(threading.Thread):
                                     max_power_level_str = "{:.1f}".format((np.maximum(-100, max_amplitude)))
 
                                     self.theta_0_list.append(theta_0)
-                                    self.elevation_0_list.append(elevation_0)
                                     self.confidence_list.append(np.max(conf_val))
                                     self.max_power_level_list.append(np.maximum(-100, max_amplitude))
                                     self.freq_list.append(write_freq)
@@ -712,7 +728,6 @@ class SignalProcessor(threading.Thread):
                             que_data_packet.append(["doa_thetas", self.DOA_theta])
                             que_data_packet.append(["DoA Result", doa_result_log])
                             que_data_packet.append(["DoA Max", theta_0])
-                            que_data_packet.append(["DoA Elevation", elevation_0])
                             que_data_packet.append(["DoA Confidence", conf_val])
                             que_data_packet.append(["DoA Squelch", update_list])
                             que_data_packet.append(["DoA Max List", self.doa_max_list])
@@ -1056,20 +1071,6 @@ class SignalProcessor(threading.Thread):
             scanning_vectors = np.empty((0, 0))
 
         # DOA estimation
-
-        # ===== 2D MUSIC L-SHAPED ARRAY PATCH BEGIN =====
-        # Force 2D steering vectors for MUSIC.
-        if self.DOA_2D_MUSIC_enabled and self.DOA_algorithm == "MUSIC":
-            scanning_vectors = gen_scanning_vectors_2d(
-                M,
-                self.custom_array_x * frq_ratio,
-                self.custom_array_y * frq_ratio,
-                self.custom_array_z * frq_ratio,
-                self.DOA_azimuth,
-                self.DOA_elevation,
-            )
-        # ===== 2D MUSIC L-SHAPED ARRAY PATCH END =====
-
         if self.DOA_algorithm == "Bartlett":  # self.en_DOA_Bartlett:
             DOA_Bartlett_res = de.DOA_Bartlett(R, scanning_vectors)
             self.DOA = DOA_Bartlett_res
@@ -1085,23 +1086,7 @@ class SignalProcessor(threading.Thread):
             DOA_MUSIC_res = DOA_MUSIC(
                 R, scanning_vectors, signal_dimension=self.DOA_expected_num_of_sources
             )  # de.DOA_MUSIC(R, scanning_vectors, signal_dimension = 1)
-            if self.DOA_2D_MUSIC_enabled:
-                self.DOA_2D = DOA_MUSIC_res.reshape(
-                    (self.DOA_elevation.size, self.DOA_azimuth.size)
-                )
-
-                # Keep old GUI/output path alive by reducing 2D spectrum to a 1D azimuth spectrum.
-                self.DOA = np.max(np.abs(self.DOA_2D), axis=0).astype(np.complex64)
-
-                peak_index = np.argmax(np.abs(self.DOA_2D))
-                el_idx, az_idx = np.unravel_index(peak_index, self.DOA_2D.shape)
-
-                azimuth_0 = float(self.DOA_azimuth[az_idx])
-                elevation_0 = float(self.DOA_elevation[el_idx])
-
-                return azimuth_0, elevation_0
-            else:
-                self.DOA = DOA_MUSIC_res
+            self.DOA = DOA_MUSIC_res
         if self.DOA_algorithm == "ROOT-MUSIC":
             is_vula = True if antennas_alignment == "VULA" else False
             doas = doa_root_music(
@@ -1129,7 +1114,7 @@ class SignalProcessor(threading.Thread):
         if self.DOA_algorithm != "ROOT-MUSIC":
             theta_0 = self.DOA_theta[np.argmax(self.DOA)]
 
-        return float(theta_0), 0.0
+        return theta_0
 
     # Enable GPS
     def enable_gps(self):
@@ -1479,42 +1464,6 @@ def DOA_TNA(R, scanning_vectors):
 
 # NUMBA optimized MUSIC function. About 100x faster on the Pi 4
 # @njit(fastmath=True, cache=True, parallel=True)
-
-# ===== 2D MUSIC L-SHAPED ARRAY PATCH BEGIN =====
-@njit(fastmath=True, cache=True)
-def gen_scanning_vectors_2d(M, custom_x, custom_y, custom_z, azimuths, elevations):
-    """
-    2D MUSIC steering vectors for azimuth/elevation search.
-    Output shape: (M, len(elevations) * len(azimuths))
-    Flatten order: point_idx = el_idx * azimuth_count + az_idx
-    """
-    az_count = azimuths.size
-    el_count = elevations.size
-    total_points = az_count * el_count
-
-    scanning_vectors = np.zeros((M, total_points), dtype=np.complex64)
-    complex_pi = 1j * 2.0 * np.pi
-    point_idx = 0
-
-    for el_idx in range(el_count):
-        el_rad = np.deg2rad(elevations[el_idx])
-        cos_el = np.cos(el_rad)
-        sin_el = np.sin(el_rad)
-
-        for az_idx in range(az_count):
-            az_rad = np.deg2rad(azimuths[az_idx])
-            ux = cos_el * np.cos(az_rad)
-            uy = cos_el * np.sin(az_rad)
-            uz = sin_el
-
-            for m in range(M):
-                phase = custom_x[m] * ux + custom_y[m] * uy + custom_z[m] * uz
-                scanning_vectors[m, point_idx] = np.exp(complex_pi * phase)
-
-            point_idx += 1
-
-    return np.ascontiguousarray(scanning_vectors)
-# ===== 2D MUSIC L-SHAPED ARRAY PATCH END =====
 @njit(fastmath=True, cache=True)
 def DOA_MUSIC(R, scanning_vectors, signal_dimension, angle_resolution=1):
     # --> Input check
