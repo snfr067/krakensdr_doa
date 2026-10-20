@@ -15,6 +15,7 @@ from variables import (
     AGC_WARNING_DISABLED_STYLE,
     AGC_WARNING_ENABLED_STYLE,
     AUTO_GAIN_VALUE,
+    OP_AUTO_GAIN_VALUE,
     DEFAULT_MAPPING_SERVER_ENDPOINT,
     HZ_TO_MHZ,
     daq_config_filename,
@@ -259,10 +260,10 @@ def settings_change_watcher(web_interface, settings_file_path, last_attempt_fail
                 last_attempt_failed = False
 
                 center_freq = float(dsp_settings.get("center_freq", 100.0))
+                saved_gain = dsp_settings.get("uniform_gain", 1.4)
                 gain = (
-                    float(dsp_settings.get("uniform_gain", 1.4))
-                    if dsp_settings.get("uniform_gain", 1.4) != "Auto"
-                    else AUTO_GAIN_VALUE
+                    AUTO_GAIN_VALUE if saved_gain == "Auto" else
+                    OP_AUTO_GAIN_VALUE if saved_gain == "Op Auto" else float(saved_gain)
                 )
 
                 web_interface.en_system_control = [1] if dsp_settings.get("en_system_control", False) else []

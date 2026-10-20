@@ -11,6 +11,7 @@ from variables import (
     dsp_settings,
     DEFAULT_MAPPING_SERVER_ENDPOINT,
     AUTO_GAIN_VALUE,
+    OP_AUTO_GAIN_VALUE,
     INVALID_SETTINGS_FILE_TIMESTAMP,
 )
 
@@ -64,10 +65,11 @@ class WebInterface:
         self.module_receiver.daq_center_freq = (
             float(dsp_settings.get("center_freq", default_center_frequency_mhz)) * 10**6
         )
+        # Keep the selected mode separate from Op Auto's current physical gain.
+        saved_gain = dsp_settings.get("uniform_gain", 15.7)
         self.module_receiver.daq_rx_gain = (
-            float(dsp_settings.get("uniform_gain", 15.7))
-            if dsp_settings.get("uniform_gain", 15.7) != "Auto"
-            else AUTO_GAIN_VALUE
+            AUTO_GAIN_VALUE if saved_gain == "Auto" else
+            OP_AUTO_GAIN_VALUE if saved_gain == "Op Auto" else float(saved_gain)
         )
         self.module_receiver.rec_ip_addr = dsp_settings.get("default_ip", "0.0.0.0")
 
@@ -276,7 +278,9 @@ class WebInterface:
         # DAQ Configurations
         data["center_freq"] = self.module_receiver.daq_center_freq / 10**6
         data["uniform_gain"] = (
-            self.module_receiver.daq_rx_gain if self.module_receiver.daq_rx_gain != AUTO_GAIN_VALUE else "Auto"
+            "Auto" if self.module_receiver.daq_rx_gain == AUTO_GAIN_VALUE else
+            "Op Auto" if self.module_receiver.daq_rx_gain == OP_AUTO_GAIN_VALUE else
+            self.module_receiver.daq_rx_gain
         )
         data["data_interface"] = dsp_settings.get("data_interface", "shmem")
         data["default_ip"] = dsp_settings.get("default_ip", "0.0.0.0")
