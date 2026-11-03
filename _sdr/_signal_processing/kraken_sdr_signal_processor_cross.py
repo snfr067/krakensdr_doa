@@ -110,7 +110,47 @@ def _detect_cross_direction():
     raise RuntimeError(f"Cannot detect local IPv4 addresses: {last_error}")
 
 
-def _send_cross_angle(angle, power_db=None):
+def _find_secondary_music_angle(primary_angle, doa_spectrum, doa_thetas):
+    """Return a distinct secondary MUSIC peak, if one is sufficiently clear.
+
+    The MUSIC pseudospectrum is used only for selecting angles; its peak
+    heights are NOT converted to received-signal power. Angular separation
+    is checked circularly (0 and 359 degrees are adjacent).
+    """
+    if doa_spectrum is None or doa_thetas is None:
+        return None
+
+    amplitudes = np.abs(np.asarray(doa_spectrum).reshape(-1))
+    angles = np.asarray(doa_thetas).reshape(-1)
+    if len(amplitudes) < 3 or len(amplitudes) != len(angles):
+        return None
+    if not np.all(np.isfinite(amplitudes)) or not np.all(np.isfinite(angles)):
+        return None
+    peak_value = float(np.max(amplitudes))
+    if peak_value <= 0.0:
+        return None
+
+    # Convert to relative MUSIC dB for prominence checking, NOT power_db.
+    relative_db = 10.0 * np.log10(np.maximum(amplitudes / peak_value, 1e-12))
+    count = len(relative_db)
+    wrapped = np.tile(relative_db, 3)
+    peak_indices, _ = signal.find_peaks(wrapped, prominence=3.0)
+
+    candidates = []
+    for wrapped_index in peak_indices:
+        if not count <= wrapped_index < 2 * count:
+            continue
+        index = wrapped_index - count
+        candidate_angle = float(angles[index])
+        separation = abs((candidate_angle - primary_angle + 180.0) % 360.0 - 180.0)
+        if separation < 10.0 or relative_db[index] < -20.0:
+            continue
+        candidates.append((float(relative_db[index]), candidate_angle))
+
+    return max(candidates)[1] if candidates else None
+
+
+def _send_cross_angle(angle, power_db=None, doa_spectrum=None, doa_thetas=None):
     """Refresh the IP role every five seconds; never guess after detection failure."""
     global _cross_role, _cross_role_checked_at
     now = time.monotonic()
@@ -125,8 +165,15 @@ def _send_cross_angle(angle, power_db=None):
             _cross_role = None
             logging.warning("DOA_1D output paused: %s", exc)
     if _cross_role is not None and math.isfinite(float(angle)):
+        angles = [float(angle)]
+        # Only horizontal MUSIC with Expected Sources = 2 supplies a spectrum.
+        # V continues to send the original single angle, regardless of setting.
+        if _cross_role == "H" and doa_spectrum is not None:
+            extra_angle = _find_secondary_music_angle(angle, doa_spectrum, doa_thetas)
+            if extra_angle is not None:
+                angles.append(extra_angle)
         try:
-            save_doa.saveDOA_1D(angle, _cross_role, power_db=power_db)
+            save_doa.saveDOA_1D(angles, _cross_role, power_db=power_db)
         except Exception:
             logging.exception("DOA_1D send failed")
 
@@ -801,7 +848,17 @@ class SignalProcessor(threading.Thread):
                                         logging.error("""Estimated DOA is not finite.""")
                                         continue
 
-                                    _send_cross_angle(theta_0, power_db=float(max_amplitude))
+                                    _send_cross_angle(
+                                        theta_0,
+                                        power_db=float(max_amplitude),
+                                        doa_spectrum=(
+                                            self.DOA
+                                            if self.DOA_algorithm == "MUSIC"
+                                            and self.DOA_expected_num_of_sources == 2
+                                            else None
+                                        ),
+                                        doa_thetas=self.DOA_theta,
+                                    )
 
                                     doa_result_log = DOA_plot_util(self.DOA)
                                     conf_val = calculate_doa_papr(self.DOA)

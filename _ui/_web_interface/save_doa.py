@@ -1,4 +1,3 @@
-# save_doa.py
 from datetime import datetime
 from pathlib import Path
 import threading
@@ -189,25 +188,39 @@ def saveDOA_Multi(doa_multi):
 
 
 def saveDOA_1D(angle, direction, power_db=None):
-    """同一包 JSON 傳送 Cross 角度、H/V 方向與 VFO 頻譜峰值。
+    """Send Cross angles and shared VFO peak power as DOA_1D JSON arrays.
 
-    power_db 為接收數位訊號的相對功率 dB，未校準為 dBm，未扣除 RX 增益。
-    舊的兩參數呼叫仍可使用；無有效強度時送出 JSON null。
+    power_db is a relative dB value (not calibrated dBm, RX gain not removed).
+    Scalar angles / missing power remain supported; all output is array-form.
     """
     import json
     import math
 
-    angle = float(angle)
-    if not math.isfinite(angle):
-        raise ValueError("angle must be finite")
+    angles_input = angle if isinstance(angle, (list, tuple)) else [angle]
+    angles = [float(value) for value in angles_input]
+    if not angles or any(not math.isfinite(value) for value in angles):
+        raise ValueError("angle must contain finite values")
     if direction not in ("H", "V"):
         raise ValueError("direction must be H or V")
-    try:
-        power_db = float(power_db)
-        if not math.isfinite(power_db):
-            power_db = None
-    except (TypeError, ValueError, OverflowError):
-        power_db = None
+    if direction == "V" and len(angles) != 1:
+        raise ValueError("V must contain exactly one angle")
+
+    if isinstance(power_db, (list, tuple)):
+        if len(power_db) != len(angles):
+            raise ValueError("power_db length must match angle length")
+        powers_input = power_db
+    else:
+        powers_input = [power_db] * len(angles)
+
+    powers = []
+    for value in powers_input:
+        try:
+            power = float(value)
+            if not math.isfinite(power):
+                power = None
+        except (TypeError, ValueError, OverflowError):
+            power = None
+        powers.append(power)
 
     now = datetime.now()
     ts = now.strftime("%Y/%m/%d %H:%M:%S.%f")[:-3]
@@ -215,9 +228,9 @@ def saveDOA_1D(angle, direction, power_db=None):
         "type": "DOA_1D",
         "time": ts,
         "timestamp_ms": int(now.timestamp() * 1000),
-        "angle": angle,
+        "angle": angles,
         "direction": direction,
-        "power_db": power_db,
+        "power_db": powers,
     }
     try:
         _send_udp(json.dumps(payload, ensure_ascii=False, allow_nan=False))
