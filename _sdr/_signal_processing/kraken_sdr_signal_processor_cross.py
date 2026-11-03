@@ -34,6 +34,7 @@ from functools import lru_cache
 from multiprocessing.dummy import Pool
 from pathlib import Path
 from typing import Tuple
+from collections import deque
 
 # Import optimization modules
 import numba as nb
@@ -58,6 +59,15 @@ from variables import (
     root_path,
     shared_path,
     status_file_path,
+    OP_AUTO_GAIN_VALUE,
+    OP_AUTO_VALID_GAINS,
+    OP_AUTO_TARGET_PEAK_DB,
+    OP_AUTO_HIGH_PEAK_DB,
+    OP_AUTO_MIN_SIGNAL_TO_NOISE_DB,
+    OP_AUTO_STEP_DB,
+    OP_AUTO_OVERLOAD_STEP_DB,
+    OP_AUTO_COOLDOWN_SEC,
+    OP_AUTO_CONFIRM_FRAMES,
 )
 
 # Shared sender, using the same deployment path as the L processor.
@@ -100,7 +110,7 @@ def _detect_cross_direction():
     raise RuntimeError(f"Cannot detect local IPv4 addresses: {last_error}")
 
 
-def _send_cross_angle(angle):
+def _send_cross_angle(angle, power_db=None):
     """Refresh the IP role every five seconds; never guess after detection failure."""
     global _cross_role, _cross_role_checked_at
     now = time.monotonic()
@@ -116,7 +126,7 @@ def _send_cross_angle(angle):
             logging.warning("DOA_1D output paused: %s", exc)
     if _cross_role is not None and math.isfinite(float(angle)):
         try:
-            save_doa.saveDOA_1D(angle, _cross_role)
+            save_doa.saveDOA_1D(angle, _cross_role, power_db=power_db)
         except Exception:
             logging.exception("DOA_1D send failed")
 
@@ -297,6 +307,11 @@ class SignalProcessor(threading.Thread):
         self.snrs = []
         self.dropped_frames = 0
 
+        # Op Auto state; Cross direction detection and existing DoA math are unchanged.
+        self._op_auto_samples = deque(maxlen=OP_AUTO_CONFIRM_FRAMES)
+        self._op_auto_epoch = -1
+        self._op_auto_last_limit_log = False
+
     @property
     def vfo_demod_modes(self):
         vfo_demod = [self.vfo_default_demod] * self.max_vfos
@@ -404,6 +419,115 @@ class SignalProcessor(threading.Thread):
                 json.dump(status, file)
         except Exception:
             pass
+
+    def _update_op_auto_gain(self, sampling_freq):
+        """Adapt common RX gain to the selected VFO without changing DoA math.
+
+        Uses the existing channel-1 FFT peak and a median off-channel floor.
+        Both are relative spectral measurements, NOT absolute received dBm.
+        ADC overdrive always has priority over increasing sensitivity.
+        """
+        rx = self.module_receiver
+        if rx.daq_rx_gain != OP_AUTO_GAIN_VALUE or not rx.op_auto_enabled:
+            self._op_auto_samples.clear()
+            self._op_auto_epoch = -1
+            return
+        if self._op_auto_epoch != rx.op_auto_epoch:
+            self._op_auto_epoch = rx.op_auto_epoch
+            self._op_auto_samples.clear()
+            self._op_auto_last_limit_log = False
+
+        if not rx.receiver_connection_status or self.spectrum is None:
+            return
+        header = rx.iq_header
+        if (not bool(header.iq_sync_flag) or not bool(header.delay_sync_flag)
+                or bool(header.noise_source_state)):
+            self._op_auto_samples.clear()
+            return
+
+        now = time.monotonic()
+        if now - rx.op_auto_last_request < OP_AUTO_COOLDOWN_SEC:
+            self._op_auto_samples.clear()
+            return
+        gains = list(OP_AUTO_VALID_GAINS)
+        current = rx.op_auto_gain
+        if current not in gains:
+            return
+        idx = gains.index(current)
+
+        # Confirm that the preceding gain command reached all five receivers.
+        # Do not base decisions on the transient frame during a gain change.
+        if_gains = getattr(header, "if_gains", [])
+        if len(if_gains) >= rx.M and rx.M:
+            requested = int(round(current * 10))
+            if any(int(value) != requested for value in if_gains[:rx.M]):
+                self._op_auto_samples.clear()
+                if now - rx.op_auto_last_request >= 6.0:
+                    rx.set_op_auto_gain(current)  # Retry an unconfirmed setting.
+                return
+
+        if header.adc_overdrive_flags:
+            if idx > 0:
+                target = max(0, idx - 1)
+                while target > 0 and current - gains[target] < OP_AUTO_OVERLOAD_STEP_DB:
+                    target -= 1
+                rx.set_op_auto_gain(gains[target])
+                self._op_auto_samples.clear()
+                self._op_auto_last_limit_log = False
+            return
+
+        selected_vfo = self.output_vfo if 0 <= self.output_vfo < self.active_vfos else 0
+        freq_offset = self.vfo_freq[selected_vfo] - rx.daq_center_freq
+        vfo_bw = max(1.0, float(self.vfo_bw[selected_vfo]))
+        freqs = self.spectrum[0, :]
+        levels = self.spectrum[1, :]
+        if len(freqs) != len(levels) or not len(freqs):
+            return
+        # Pick the peak inside the user's VFO, not the global maximum.
+        in_band = np.abs(freqs - freq_offset) <= max(vfo_bw / 2.0, sampling_freq / len(freqs))
+        off_band = np.abs(freqs - freq_offset) > max(vfo_bw * 2.0, sampling_freq * 4.0 / len(freqs))
+        if not np.any(in_band) or not np.any(off_band):
+            return
+        peak = float(np.max(levels[in_band]))
+        floor = float(np.median(levels[off_band]))
+        # A silent/zero-valued frame can produce -inf in a logarithmic FFT.
+        # Treat it as weak, rather than leaving the gain controller stuck.
+        if np.isnan(peak) or np.isnan(floor):
+            return
+        peak = max(-160.0, peak) if np.isfinite(peak) else -160.0
+        floor = max(-160.0, floor) if np.isfinite(floor) else -160.0
+        snr_proxy = peak - floor
+        self._op_auto_samples.append((peak, snr_proxy))
+        if len(self._op_auto_samples) < OP_AUTO_CONFIRM_FRAMES:
+            return
+        median_peak = float(np.median([p for p, _ in self._op_auto_samples]))
+        median_snr = float(np.median([s for _, s in self._op_auto_samples]))
+        self._op_auto_samples.clear()
+
+        if median_peak >= OP_AUTO_HIGH_PEAK_DB:
+            if idx > 0:
+                rx.set_op_auto_gain(gains[max(0, idx - 1)])
+                self._op_auto_last_limit_log = False
+            return
+        weak = median_peak < OP_AUTO_TARGET_PEAK_DB or median_snr < OP_AUTO_MIN_SIGNAL_TO_NOISE_DB
+        if weak and idx < len(gains) - 1:
+            target = idx + 1
+            while target < len(gains) - 1 and gains[target] - current < OP_AUTO_STEP_DB:
+                target += 1
+            if rx.set_op_auto_gain(gains[target]):
+                self.logger.info(
+                    "Op Auto: peak=%.1f, signal/floor=%.1f dB, gain %.1f -> %.1f dB",
+                    median_peak, median_snr, current, gains[target],
+                )
+                self._op_auto_last_limit_log = False
+        elif weak and idx == len(gains) - 1 and not self._op_auto_last_limit_log:
+            self.logger.warning(
+                "Op Auto: maximum gain %.1f dB; weak target peak %.1f, signal/floor %.1f dB",
+                current, median_peak, median_snr,
+            )
+            self._op_auto_last_limit_log = True
+        elif not weak:
+            self._op_auto_last_limit_log = False
 
     def run(self):
         """
@@ -537,6 +661,9 @@ class SignalProcessor(threading.Thread):
 
                     max_amplitude = np.max(self.spectrum[1, :])  # Max amplitude out of all 5 channels
                     que_data_packet.append(["max_amplitude", max_amplitude])
+
+                    # Independent Op Auto gain management; unchanged Cross DoA path follows.
+                    self._update_op_auto_gain(sampling_freq)
 
                     # -----> DoA PROCESSING <-----
                     try:
@@ -674,7 +801,7 @@ class SignalProcessor(threading.Thread):
                                         logging.error("""Estimated DOA is not finite.""")
                                         continue
 
-                                    _send_cross_angle(theta_0)
+                                    _send_cross_angle(theta_0, power_db=float(max_amplitude))
 
                                     doa_result_log = DOA_plot_util(self.DOA)
                                     conf_val = calculate_doa_papr(self.DOA)

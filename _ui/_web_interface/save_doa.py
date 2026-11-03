@@ -185,3 +185,47 @@ def saveDOA_Multi(doa_multi):
                 f.write(f"{ts}, UDP_SEND_ERROR: {e}\n")
         except Exception:
             pass
+
+
+
+def saveDOA_1D(angle, direction, power_db=None):
+    """同一包 JSON 傳送 Cross 角度、H/V 方向與 VFO 頻譜峰值。
+
+    power_db 為接收數位訊號的相對功率 dB，未校準為 dBm，未扣除 RX 增益。
+    舊的兩參數呼叫仍可使用；無有效強度時送出 JSON null。
+    """
+    import json
+    import math
+
+    angle = float(angle)
+    if not math.isfinite(angle):
+        raise ValueError("angle must be finite")
+    if direction not in ("H", "V"):
+        raise ValueError("direction must be H or V")
+    try:
+        power_db = float(power_db)
+        if not math.isfinite(power_db):
+            power_db = None
+    except (TypeError, ValueError, OverflowError):
+        power_db = None
+
+    now = datetime.now()
+    ts = now.strftime("%Y/%m/%d %H:%M:%S.%f")[:-3]
+    payload = {
+        "type": "DOA_1D",
+        "time": ts,
+        "timestamp_ms": int(now.timestamp() * 1000),
+        "angle": angle,
+        "direction": direction,
+        "power_db": power_db,
+    }
+    try:
+        _send_udp(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+    except Exception as e:
+        print("[UDP] send error:", e)
+        try:
+            _ensure_logfile()
+            with _log_file.open("a", encoding="utf-8") as f:
+                f.write(f"{ts}, UDP_SEND_ERROR: {e}\n")
+        except Exception:
+            pass
