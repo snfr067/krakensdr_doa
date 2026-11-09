@@ -82,6 +82,7 @@ spec.loader.exec_module(save_doa)
 VERTICAL_DEVICE_IP = "192.168.50.114"
 _cross_role = None
 _cross_role_checked_at = float("-inf")
+_cross_power_fallback_log_at = float("-inf")
 
 
 def _detect_cross_direction():
@@ -150,9 +151,74 @@ def _find_secondary_music_angle(primary_angle, doa_spectrum, doa_thetas):
     return max(candidates)[1] if candidates else None
 
 
-def _send_cross_angle(angle, power_db=None, doa_spectrum=None, doa_thetas=None):
+def _estimate_cross_source_power_db(processor, iq_samples, angles, reference_power_db, vfo_freq):
+    """Estimate relative per-angle power from the current channelized IQ data.
+
+    Fit both MUSIC direction steering vectors to the SAME multi-channel IQ
+    snapshots by least squares (including coherent paths). The strongest
+    component is anchored to the existing VFO FFT max_amplitude, preserving
+    the current relative-dB display scale. These are not calibrated dBm.
+    Return None for unsupported/ill-conditioned fits so the original shared
+    power can be used instead of publishing an unstable estimate.
+    """
+    if len(angles) != 2 or iq_samples is None or vfo_freq is None:
+        return None
+    try:
+        baseline = float(reference_power_db)
+        x = np.asarray(iq_samples)
+        if (not math.isfinite(baseline) or x.ndim != 2 or
+                x.shape[0] < 3 or x.shape[1] == 0 or
+                not np.all(np.isfinite(x))):
+            return None
+
+        alignment = processor.DOA_ant_alignment
+        # UCA with phase-mode conversion (VULA) has a different signal basis;
+        # do not combine that estimator's angles with raw-UCA IQ steering.
+        if alignment == "VULA" or (alignment == "UCA" and processor.DOA_decorrelation_method != "Off"):
+            return None
+
+        ratio = float(vfo_freq) / float(processor.module_receiver.daq_center_freq)
+        if not math.isfinite(ratio) or ratio <= 0:
+            return None
+        m = x.shape[0]
+        if alignment in ("ULA", "UCA"):
+            steering = gen_scanning_vectors(
+                m, processor.DOA_inter_elem_space * ratio, alignment, int(processor.array_offset)
+            )
+        elif alignment == "Custom":
+            steering = gen_scanning_vectors_custom(
+                m, processor.custom_array_x * ratio, processor.custom_array_y * ratio
+            )
+        else:
+            return None
+
+        # MUSIC scans at integer angles 0..359; reuse that exact grid/basis.
+        indices = [int(round(float(a))) % 360 for a in angles]
+        a_matrix = np.asarray(steering[:, indices], dtype=np.complex128)
+        if not np.all(np.isfinite(a_matrix)) or np.linalg.cond(a_matrix) > 50.0:
+            return None
+
+        # Solve A S ~= X jointly: two simultaneously received directions.
+        components = np.linalg.lstsq(a_matrix, x, rcond=None)[0]
+        component_powers = np.mean(np.abs(components) ** 2, axis=1)
+        if not np.all(np.isfinite(component_powers)):
+            return None
+        strongest = float(np.max(component_powers))
+        if strongest <= 0:
+            return None
+
+        # dB difference is obtained from linear IQ power; anchor only the
+        # absolute display offset to the existing single-VFO max_amplitude.
+        relative = 10.0 * np.log10(np.maximum(component_powers / strongest, 1e-12))
+        return [float(baseline + delta) for delta in relative]
+    except (ArithmeticError, TypeError, ValueError, np.linalg.LinAlgError):
+        return None
+
+
+def _send_cross_angle(angle, power_db=None, doa_spectrum=None, doa_thetas=None,
+                      processor=None, iq_samples=None, vfo_freq=None):
     """Refresh the IP role every five seconds; never guess after detection failure."""
-    global _cross_role, _cross_role_checked_at
+    global _cross_role, _cross_role_checked_at, _cross_power_fallback_log_at
     now = time.monotonic()
     if now - _cross_role_checked_at >= 5.0:
         old_role = _cross_role
@@ -172,8 +238,25 @@ def _send_cross_angle(angle, power_db=None, doa_spectrum=None, doa_thetas=None):
             extra_angle = _find_secondary_music_angle(angle, doa_spectrum, doa_thetas)
             if extra_angle is not None:
                 angles.append(extra_angle)
+        send_power = power_db
+        if _cross_role == "H" and len(angles) == 2 and processor is not None:
+            try:
+                estimated = _estimate_cross_source_power_db(
+                    processor, iq_samples, angles, power_db, vfo_freq
+                )
+            except Exception:
+                estimated = None
+                logging.exception("DOA_1D H per-source power estimation failed")
+            if estimated is not None:
+                send_power = estimated
+            else:
+                # Degenerate steering geometry or unusable IQ: retain the
+                # prior shared-power behavior rather than invent values.
+                if now - _cross_power_fallback_log_at >= 30.0:
+                    logging.warning("DOA_1D H: per-source power unavailable; using shared VFO power")
+                    _cross_power_fallback_log_at = now
         try:
-            save_doa.saveDOA_1D(angles, _cross_role, power_db=power_db)
+            save_doa.saveDOA_1D(angles, _cross_role, power_db=send_power)
         except Exception:
             logging.exception("DOA_1D send failed")
 
@@ -858,6 +941,9 @@ class SignalProcessor(threading.Thread):
                                             else None
                                         ),
                                         doa_thetas=self.DOA_theta,
+                                        processor=self,
+                                        iq_samples=vfo_channel,
+                                        vfo_freq=self.vfo_freq[i],
                                     )
 
                                     doa_result_log = DOA_plot_util(self.DOA)
