@@ -24,6 +24,7 @@ import logging
 import os
 import socket
 import sys
+import time
 
 # Import built-in modules
 from struct import pack
@@ -33,7 +34,7 @@ from threading import Lock
 import numpy as np
 from iq_header import IQHeader
 from shmemIface import inShmemIface
-from variables import AUTO_GAIN_VALUE
+from variables import AUTO_GAIN_VALUE, OP_AUTO_GAIN_VALUE, OP_AUTO_START_GAIN, OP_AUTO_VALID_GAINS
 
 IN_SHMEM_IFACE_READ_TIMEOUT = 5.0  # sec
 
@@ -59,6 +60,11 @@ class ReceiverRTLSDR:
         self.daq_center_freq = 100  # MHz
         self.daq_rx_gain = 0  # [dB]
         self.daq_agc = False
+        # Op Auto's physical gain is separate from the web UI's selected mode.
+        self.op_auto_enabled = False
+        self.op_auto_gain = OP_AUTO_START_GAIN
+        self.op_auto_epoch = 0
+        self.op_auto_last_request = 0.0
 
         # UI interface
         self.data_que = data_que
@@ -369,8 +375,13 @@ class ReceiverRTLSDR:
         if gain == AUTO_GAIN_VALUE:
             self.set_if_agc()
             return
+        if gain == OP_AUTO_GAIN_VALUE:
+            self.enable_op_auto()
+            return
 
         if self.receiver_connection_status:  # Check connection
+            self.op_auto_enabled = False
+            self.op_auto_epoch += 1
             self.daq_rx_gain = gain
             self.daq_agc = False
 
@@ -392,6 +403,8 @@ class ReceiverRTLSDR:
 
         """
         if self.receiver_connection_status:  # Check connection
+            self.op_auto_enabled = False
+            self.op_auto_epoch += 1
             self.daq_rx_gain = AUTO_GAIN_VALUE
             self.daq_agc = True
 
@@ -403,6 +416,58 @@ class ReceiverRTLSDR:
             except Exception as error:
                 self.logger.error("Unable to start communication thread")
                 self.logger.error(f"Error message: {error}")
+
+    def enable_op_auto(self):
+        """Select Op Auto and initialize all channels to its starting fixed gain."""
+        self.daq_rx_gain = OP_AUTO_GAIN_VALUE
+        self.daq_agc = False
+        self.op_auto_enabled = True
+        self.op_auto_epoch += 1
+        self.op_auto_gain = OP_AUTO_START_GAIN
+        self.op_auto_last_request = 0.0
+        if self.receiver_connection_status:
+            self._send_op_auto_gain(OP_AUTO_START_GAIN)
+
+    def _send_op_auto_gain(self, gain):
+        """Send one identical manual tuner gain value to all connected channels."""
+        if not (self.receiver_connection_status and self.op_auto_enabled and self.M > 0):
+            return False
+        if gain not in OP_AUTO_VALID_GAINS:
+            self.logger.error("Op Auto: invalid tuner gain %s", gain)
+            return False
+        try:
+            gain_list = [int(round(gain * 10))] * self.M
+            cmd = b"GAIN" + pack("I" * self.M, *gain_list)
+            msg_bytes = cmd + bytearray(128 - len(cmd))
+            _thread.start_new_thread(self._op_auto_gain_control_message, (msg_bytes, self.op_auto_epoch))
+        except Exception as error:
+            self.logger.error("Op Auto: failed to dispatch gain command: %s", error)
+            return False
+        self.op_auto_gain = gain
+        self.op_auto_last_request = time.monotonic()
+        self.logger.info("Op Auto: requested common RX gain %.1f dB", gain)
+        return True
+
+    def _op_auto_gain_control_message(self, msg_bytes, epoch):
+        """Use the existing control lock, without filling the UI's size-1 queue."""
+        try:
+            with self.ctr_iface_thread_lock:
+                # A queued Op Auto command must not run after a mode change.
+                if (not self.op_auto_enabled or self.daq_rx_gain != OP_AUTO_GAIN_VALUE
+                        or self.op_auto_epoch != epoch or not self.receiver_connection_status):
+                    return
+                self.ctr_iface_socket.sendall(msg_bytes)
+                response = self.ctr_iface_socket.recv(128)
+                if response[:4] != b"FNSD":
+                    self.logger.error("Op Auto: gain command failed: %r", response[:32])
+        except Exception as error:
+            self.logger.error("Op Auto: control communication failed: %s", error)
+
+    def set_op_auto_gain(self, gain):
+        """Used exclusively by Op Auto; preserves the selected UI gain mode."""
+        if not self.op_auto_enabled:
+            return False
+        return self._send_op_auto_gain(gain)
 
     def close(self):
         """

@@ -34,6 +34,7 @@ from functools import lru_cache
 from multiprocessing.dummy import Pool
 from pathlib import Path
 from typing import Tuple
+from collections import deque
 
 # Import optimization modules
 import numba as nb
@@ -58,7 +59,207 @@ from variables import (
     root_path,
     shared_path,
     status_file_path,
+    OP_AUTO_GAIN_VALUE,
+    OP_AUTO_VALID_GAINS,
+    OP_AUTO_TARGET_PEAK_DB,
+    OP_AUTO_HIGH_PEAK_DB,
+    OP_AUTO_MIN_SIGNAL_TO_NOISE_DB,
+    OP_AUTO_STEP_DB,
+    OP_AUTO_OVERLOAD_STEP_DB,
+    OP_AUTO_COOLDOWN_SEC,
+    OP_AUTO_CONFIRM_FRAMES,
 )
+
+# Shared sender, using the same deployment path as the L processor.
+import importlib.util
+import subprocess
+
+SAVE_DOA_PATH = Path(__file__).resolve().parents[2] / "_ui" / "_web_interface" / "save_doa.py"
+spec = importlib.util.spec_from_file_location("save_doa", SAVE_DOA_PATH)
+save_doa = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(save_doa)
+
+VERTICAL_DEVICE_IP = "192.168.50.114"
+_cross_role = None
+_cross_role_checked_at = float("-inf")
+_cross_power_fallback_log_at = float("-inf")
+
+
+def _detect_cross_direction():
+    """Read all local IPv4 addresses, including secondary interface addresses."""
+    last_error = None
+    for command in ("ip", "/usr/sbin/ip", "/sbin/ip"):
+        try:
+            result = subprocess.run(
+                [command, "-j", "-4", "addr", "show"],
+                capture_output=True, text=True, check=True, timeout=2,
+            )
+            interfaces = json.loads(result.stdout)
+            addresses = {
+                item["local"]
+                for interface in interfaces
+                for item in interface.get("addr_info", [])
+                if item.get("family") == "inet" and item.get("local")
+            }
+            if VERTICAL_DEVICE_IP in addresses:
+                return "V"
+            if any(address != "0.0.0.0" and not address.startswith("127.") for address in addresses):
+                return "H"
+            raise RuntimeError("No non-loopback IPv4 address is ready")
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            last_error = exc
+    raise RuntimeError(f"Cannot detect local IPv4 addresses: {last_error}")
+
+
+def _find_secondary_music_angle(primary_angle, doa_spectrum, doa_thetas):
+    """Return a distinct secondary MUSIC peak, if one is sufficiently clear.
+
+    The MUSIC pseudospectrum is used only for selecting angles; its peak
+    heights are NOT converted to received-signal power. Angular separation
+    is checked circularly (0 and 359 degrees are adjacent).
+    """
+    if doa_spectrum is None or doa_thetas is None:
+        return None
+
+    amplitudes = np.abs(np.asarray(doa_spectrum).reshape(-1))
+    angles = np.asarray(doa_thetas).reshape(-1)
+    if len(amplitudes) < 3 or len(amplitudes) != len(angles):
+        return None
+    if not np.all(np.isfinite(amplitudes)) or not np.all(np.isfinite(angles)):
+        return None
+    peak_value = float(np.max(amplitudes))
+    if peak_value <= 0.0:
+        return None
+
+    # Convert to relative MUSIC dB for prominence checking, NOT power_db.
+    relative_db = 10.0 * np.log10(np.maximum(amplitudes / peak_value, 1e-12))
+    count = len(relative_db)
+    wrapped = np.tile(relative_db, 3)
+    peak_indices, _ = signal.find_peaks(wrapped, prominence=3.0)
+
+    candidates = []
+    for wrapped_index in peak_indices:
+        if not count <= wrapped_index < 2 * count:
+            continue
+        index = wrapped_index - count
+        candidate_angle = float(angles[index])
+        separation = abs((candidate_angle - primary_angle + 180.0) % 360.0 - 180.0)
+        if separation < 10.0 or relative_db[index] < -20.0:
+            continue
+        candidates.append((float(relative_db[index]), candidate_angle))
+
+    return max(candidates)[1] if candidates else None
+
+
+def _estimate_cross_source_power_db(processor, iq_samples, angles, reference_power_db, vfo_freq):
+    """Estimate relative per-angle power from the current channelized IQ data.
+
+    Fit both MUSIC direction steering vectors to the SAME multi-channel IQ
+    snapshots by least squares (including coherent paths). The strongest
+    component is anchored to the existing VFO FFT max_amplitude, preserving
+    the current relative-dB display scale. These are not calibrated dBm.
+    Return None for unsupported/ill-conditioned fits so the original shared
+    power can be used instead of publishing an unstable estimate.
+    """
+    if len(angles) != 2 or iq_samples is None or vfo_freq is None:
+        return None
+    try:
+        baseline = float(reference_power_db)
+        x = np.asarray(iq_samples)
+        if (not math.isfinite(baseline) or x.ndim != 2 or
+                x.shape[0] < 3 or x.shape[1] == 0 or
+                not np.all(np.isfinite(x))):
+            return None
+
+        alignment = processor.DOA_ant_alignment
+        # UCA with phase-mode conversion (VULA) has a different signal basis;
+        # do not combine that estimator's angles with raw-UCA IQ steering.
+        if alignment == "VULA" or (alignment == "UCA" and processor.DOA_decorrelation_method != "Off"):
+            return None
+
+        ratio = float(vfo_freq) / float(processor.module_receiver.daq_center_freq)
+        if not math.isfinite(ratio) or ratio <= 0:
+            return None
+        m = x.shape[0]
+        if alignment in ("ULA", "UCA"):
+            steering = gen_scanning_vectors(
+                m, processor.DOA_inter_elem_space * ratio, alignment, int(processor.array_offset)
+            )
+        elif alignment == "Custom":
+            steering = gen_scanning_vectors_custom(
+                m, processor.custom_array_x * ratio, processor.custom_array_y * ratio
+            )
+        else:
+            return None
+
+        # MUSIC scans at integer angles 0..359; reuse that exact grid/basis.
+        indices = [int(round(float(a))) % 360 for a in angles]
+        a_matrix = np.asarray(steering[:, indices], dtype=np.complex128)
+        if not np.all(np.isfinite(a_matrix)) or np.linalg.cond(a_matrix) > 50.0:
+            return None
+
+        # Solve A S ~= X jointly: two simultaneously received directions.
+        components = np.linalg.lstsq(a_matrix, x, rcond=None)[0]
+        component_powers = np.mean(np.abs(components) ** 2, axis=1)
+        if not np.all(np.isfinite(component_powers)):
+            return None
+        strongest = float(np.max(component_powers))
+        if strongest <= 0:
+            return None
+
+        # dB difference is obtained from linear IQ power; anchor only the
+        # absolute display offset to the existing single-VFO max_amplitude.
+        relative = 10.0 * np.log10(np.maximum(component_powers / strongest, 1e-12))
+        return [float(baseline + delta) for delta in relative]
+    except (ArithmeticError, TypeError, ValueError, np.linalg.LinAlgError):
+        return None
+
+
+def _send_cross_angle(angle, power_db=None, doa_spectrum=None, doa_thetas=None,
+                      processor=None, iq_samples=None, vfo_freq=None):
+    """Refresh the IP role every five seconds; never guess after detection failure."""
+    global _cross_role, _cross_role_checked_at, _cross_power_fallback_log_at
+    now = time.monotonic()
+    if now - _cross_role_checked_at >= 5.0:
+        old_role = _cross_role
+        _cross_role_checked_at = now
+        try:
+            _cross_role = _detect_cross_direction()
+            if _cross_role != old_role:
+                logging.info("DOA_1D local IP role: %s", _cross_role)
+        except Exception as exc:
+            _cross_role = None
+            logging.warning("DOA_1D output paused: %s", exc)
+    if _cross_role is not None and math.isfinite(float(angle)):
+        angles = [float(angle)]
+        # Only horizontal MUSIC with Expected Sources = 2 supplies a spectrum.
+        # V continues to send the original single angle, regardless of setting.
+        if _cross_role == "H" and doa_spectrum is not None:
+            extra_angle = _find_secondary_music_angle(angle, doa_spectrum, doa_thetas)
+            if extra_angle is not None:
+                angles.append(extra_angle)
+        send_power = power_db
+        if _cross_role == "H" and len(angles) == 2 and processor is not None:
+            try:
+                estimated = _estimate_cross_source_power_db(
+                    processor, iq_samples, angles, power_db, vfo_freq
+                )
+            except Exception:
+                estimated = None
+                logging.exception("DOA_1D H per-source power estimation failed")
+            if estimated is not None:
+                send_power = estimated
+            else:
+                # Degenerate steering geometry or unusable IQ: retain the
+                # prior shared-power behavior rather than invent values.
+                if now - _cross_power_fallback_log_at >= 30.0:
+                    logging.warning("DOA_1D H: per-source power unavailable; using shared VFO power")
+                    _cross_power_fallback_log_at = now
+        try:
+            save_doa.saveDOA_1D(angles, _cross_role, power_db=send_power)
+        except Exception:
+            logging.exception("DOA_1D send failed")
+
 
 # os.environ['OPENBLAS_NUM_THREADS'] = '4'
 # os.environ['NUMBA_CPU_NAME'] = 'cortex-a72'
@@ -236,6 +437,11 @@ class SignalProcessor(threading.Thread):
         self.snrs = []
         self.dropped_frames = 0
 
+        # Op Auto state; Cross direction detection and existing DoA math are unchanged.
+        self._op_auto_samples = deque(maxlen=OP_AUTO_CONFIRM_FRAMES)
+        self._op_auto_epoch = -1
+        self._op_auto_last_limit_log = False
+
     @property
     def vfo_demod_modes(self):
         vfo_demod = [self.vfo_default_demod] * self.max_vfos
@@ -343,6 +549,115 @@ class SignalProcessor(threading.Thread):
                 json.dump(status, file)
         except Exception:
             pass
+
+    def _update_op_auto_gain(self, sampling_freq):
+        """Adapt common RX gain to the selected VFO without changing DoA math.
+
+        Uses the existing channel-1 FFT peak and a median off-channel floor.
+        Both are relative spectral measurements, NOT absolute received dBm.
+        ADC overdrive always has priority over increasing sensitivity.
+        """
+        rx = self.module_receiver
+        if rx.daq_rx_gain != OP_AUTO_GAIN_VALUE or not rx.op_auto_enabled:
+            self._op_auto_samples.clear()
+            self._op_auto_epoch = -1
+            return
+        if self._op_auto_epoch != rx.op_auto_epoch:
+            self._op_auto_epoch = rx.op_auto_epoch
+            self._op_auto_samples.clear()
+            self._op_auto_last_limit_log = False
+
+        if not rx.receiver_connection_status or self.spectrum is None:
+            return
+        header = rx.iq_header
+        if (not bool(header.iq_sync_flag) or not bool(header.delay_sync_flag)
+                or bool(header.noise_source_state)):
+            self._op_auto_samples.clear()
+            return
+
+        now = time.monotonic()
+        if now - rx.op_auto_last_request < OP_AUTO_COOLDOWN_SEC:
+            self._op_auto_samples.clear()
+            return
+        gains = list(OP_AUTO_VALID_GAINS)
+        current = rx.op_auto_gain
+        if current not in gains:
+            return
+        idx = gains.index(current)
+
+        # Confirm that the preceding gain command reached all five receivers.
+        # Do not base decisions on the transient frame during a gain change.
+        if_gains = getattr(header, "if_gains", [])
+        if len(if_gains) >= rx.M and rx.M:
+            requested = int(round(current * 10))
+            if any(int(value) != requested for value in if_gains[:rx.M]):
+                self._op_auto_samples.clear()
+                if now - rx.op_auto_last_request >= 6.0:
+                    rx.set_op_auto_gain(current)  # Retry an unconfirmed setting.
+                return
+
+        if header.adc_overdrive_flags:
+            if idx > 0:
+                target = max(0, idx - 1)
+                while target > 0 and current - gains[target] < OP_AUTO_OVERLOAD_STEP_DB:
+                    target -= 1
+                rx.set_op_auto_gain(gains[target])
+                self._op_auto_samples.clear()
+                self._op_auto_last_limit_log = False
+            return
+
+        selected_vfo = self.output_vfo if 0 <= self.output_vfo < self.active_vfos else 0
+        freq_offset = self.vfo_freq[selected_vfo] - rx.daq_center_freq
+        vfo_bw = max(1.0, float(self.vfo_bw[selected_vfo]))
+        freqs = self.spectrum[0, :]
+        levels = self.spectrum[1, :]
+        if len(freqs) != len(levels) or not len(freqs):
+            return
+        # Pick the peak inside the user's VFO, not the global maximum.
+        in_band = np.abs(freqs - freq_offset) <= max(vfo_bw / 2.0, sampling_freq / len(freqs))
+        off_band = np.abs(freqs - freq_offset) > max(vfo_bw * 2.0, sampling_freq * 4.0 / len(freqs))
+        if not np.any(in_band) or not np.any(off_band):
+            return
+        peak = float(np.max(levels[in_band]))
+        floor = float(np.median(levels[off_band]))
+        # A silent/zero-valued frame can produce -inf in a logarithmic FFT.
+        # Treat it as weak, rather than leaving the gain controller stuck.
+        if np.isnan(peak) or np.isnan(floor):
+            return
+        peak = max(-160.0, peak) if np.isfinite(peak) else -160.0
+        floor = max(-160.0, floor) if np.isfinite(floor) else -160.0
+        snr_proxy = peak - floor
+        self._op_auto_samples.append((peak, snr_proxy))
+        if len(self._op_auto_samples) < OP_AUTO_CONFIRM_FRAMES:
+            return
+        median_peak = float(np.median([p for p, _ in self._op_auto_samples]))
+        median_snr = float(np.median([s for _, s in self._op_auto_samples]))
+        self._op_auto_samples.clear()
+
+        if median_peak >= OP_AUTO_HIGH_PEAK_DB:
+            if idx > 0:
+                rx.set_op_auto_gain(gains[max(0, idx - 1)])
+                self._op_auto_last_limit_log = False
+            return
+        weak = median_peak < OP_AUTO_TARGET_PEAK_DB or median_snr < OP_AUTO_MIN_SIGNAL_TO_NOISE_DB
+        if weak and idx < len(gains) - 1:
+            target = idx + 1
+            while target < len(gains) - 1 and gains[target] - current < OP_AUTO_STEP_DB:
+                target += 1
+            if rx.set_op_auto_gain(gains[target]):
+                self.logger.info(
+                    "Op Auto: peak=%.1f, signal/floor=%.1f dB, gain %.1f -> %.1f dB",
+                    median_peak, median_snr, current, gains[target],
+                )
+                self._op_auto_last_limit_log = False
+        elif weak and idx == len(gains) - 1 and not self._op_auto_last_limit_log:
+            self.logger.warning(
+                "Op Auto: maximum gain %.1f dB; weak target peak %.1f, signal/floor %.1f dB",
+                current, median_peak, median_snr,
+            )
+            self._op_auto_last_limit_log = True
+        elif not weak:
+            self._op_auto_last_limit_log = False
 
     def run(self):
         """
@@ -476,6 +791,9 @@ class SignalProcessor(threading.Thread):
 
                     max_amplitude = np.max(self.spectrum[1, :])  # Max amplitude out of all 5 channels
                     que_data_packet.append(["max_amplitude", max_amplitude])
+
+                    # Independent Op Auto gain management; unchanged Cross DoA path follows.
+                    self._update_op_auto_gain(sampling_freq)
 
                     # -----> DoA PROCESSING <-----
                     try:
@@ -612,6 +930,21 @@ class SignalProcessor(threading.Thread):
                                     if not numba_isfinite(self.DOA):
                                         logging.error("""Estimated DOA is not finite.""")
                                         continue
+
+                                    _send_cross_angle(
+                                        theta_0,
+                                        power_db=float(max_amplitude),
+                                        doa_spectrum=(
+                                            self.DOA
+                                            if self.DOA_algorithm == "MUSIC"
+                                            and self.DOA_expected_num_of_sources == 2
+                                            else None
+                                        ),
+                                        doa_thetas=self.DOA_theta,
+                                        processor=self,
+                                        iq_samples=vfo_channel,
+                                        vfo_freq=self.vfo_freq[i],
+                                    )
 
                                     doa_result_log = DOA_plot_util(self.DOA)
                                     conf_val = calculate_doa_papr(self.DOA)
@@ -756,7 +1089,7 @@ class SignalProcessor(threading.Thread):
                             for j, freq in enumerate(self.freq_list):
                                 # KrakenSDR Android App Output
                                 sub_message = ""
-                                sub_message += f"{self.timestamp}, {self.theta_0_list[j]}, {self.confidence_list[j]}, {self.max_power_level_list[j]}, "
+                                sub_message += f"{self.timestamp}, {360 - self.theta_0_list[j]}, {self.confidence_list[j]}, {self.max_power_level_list[j]}, "
                                 sub_message += f"{freq}, {self.DOA_ant_alignment}, {self.latency}, {self.station_id}, "
                                 sub_message += f"{self.latitude}, {self.longitude}, {self.heading}, {self.heading}, "
                                 sub_message += "GPS, R, R, R, R"  # Reserve 6 entries for other things # NOTE: Second heading is reserved for GPS heading / compass heading differentiation
@@ -828,21 +1161,26 @@ class SignalProcessor(threading.Thread):
                                 self.snrs[0],
                             )
                         elif self.DOA_data_format == "Kraken Pro Remote":
-                            self.wr_json(
-                                self.station_id,
-                                DOA_str,
-                                confidence_str,
-                                max_power_level_str,
-                                write_freq,
-                                doa_result_log,
-                                self.latitude,
-                                self.longitude,
-                                self.heading,
-                                self.speed,
-                                self.adc_overdrive,
-                                self.number_of_correlated_sources[0],
-                                self.snrs[0],
-                            )
+                            # for multi VFOs: send each VFO as a single Message
+
+                            for j, freq in enumerate(self.freq_list):
+                                # Output one VFO Dataset to the remote Server
+                                self.wr_json(
+                                    self.station_id,
+                                    f"{self.theta_0_list[j]}",
+                                    f"{np.max(self.confidence_list[j]):.2f}",
+                                    f"{np.maximum(-100, self.max_power_level_list[j]):.1f}",
+                                    freq,
+                                    self.doa_result_log_list[j],
+                                    self.latitude,
+                                    self.longitude,
+                                    self.heading,
+                                    self.speed,
+                                    self.adc_overdrive,
+                                    self.number_of_correlated_sources[0],  # maybe needs j as well
+                                    self.snrs[0],  # maybe needs j as well
+                                )
+
                         elif self.DOA_data_format == "RDF Mapper":
                             time_elapsed = time.time() - self.rdf_mapper_last_write_time
                             if (
@@ -850,7 +1188,10 @@ class SignalProcessor(threading.Thread):
                             ):  # Upload to RDF Mapper server only every 1s to ensure we dont overload his server
                                 self.rdf_mapper_last_write_time = time.time()
                                 elat, elng = calculate_end_lat_lng(
-                                    self.latitude, self.longitude, int(DOA_str), self.heading
+                                    self.latitude,
+                                    self.longitude,
+                                    int(float(DOA_str)),
+                                    self.heading,  # DOA_str needs to be converted to stop crashing here
                                 )
                                 rdf_post = {
                                     "id": self.station_id,
@@ -876,7 +1217,7 @@ class SignalProcessor(threading.Thread):
                                     pass
 
                                 message = ""
-                                if doa_result_log:
+                                if doa_result_log.size > 0:
                                     doa_result_log = doa_result_log + np.abs(np.min(doa_result_log))
                                     for i in range(len(doa_result_log)):
                                         message += ", " + "{:.2f}".format(doa_result_log[i])

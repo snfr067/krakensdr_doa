@@ -122,6 +122,24 @@ DEFAULT_MAPPING_SERVER_ENDPOINT = "wss://map.krakenrf.com:2096"
 
 AUTO_GAIN_VALUE = -100.0
 
+# Op Auto is distinct from KrakenSDR's hardware AGC and from a fixed gain.
+OP_AUTO_GAIN_VALUE = -101.0
+OP_AUTO_START_GAIN = 15.7
+OP_AUTO_VALID_GAINS = (
+    0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7,
+    16.6, 19.7, 20.7, 22.9, 25.4, 28.0, 29.7, 32.8, 33.8,
+    36.4, 37.2, 38.6, 40.2, 42.1, 43.4, 43.9, 44.5, 48.0, 49.6,
+)
+# Settings for a first field test. Frequency-specific FFT measurements are
+# relative to the existing KrakenSDR spectrum scaling, not calibrated dBm.
+OP_AUTO_TARGET_PEAK_DB = -35.0
+OP_AUTO_HIGH_PEAK_DB = -13.0
+OP_AUTO_MIN_SIGNAL_TO_NOISE_DB = 8.0
+OP_AUTO_STEP_DB = 5.0
+OP_AUTO_OVERLOAD_STEP_DB = 9.0
+OP_AUTO_COOLDOWN_SEC = 1.8
+OP_AUTO_CONFIRM_FRAMES = 3
+
 AGC_WARNING = "WARNING: Automatic gain control might lead to erroneous results because (a) it can overshoot and overdrive ADC and (b) gains are controlled independently on each channel."
 AGC_WARNING_DISABLED_STYLE = {"display": "none"}
 AGC_WARNING_ENABLED_STYLE = {"color": "#f39c12", "display": "block"}

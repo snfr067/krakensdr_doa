@@ -13,6 +13,7 @@ from utils import get_agc_warning_style_from_gain
 from variables import (
     AGC_WARNING,
     AUTO_GAIN_VALUE,
+    OP_AUTO_GAIN_VALUE,
     calibration_tack_modes,
     daq_config_filename,
     daq_preconfigs_path,
@@ -86,6 +87,7 @@ def get_daq_config_card_layout():
                     id="daq_rx_gain",
                     options=[
                         {"label": "Auto", "value": AUTO_GAIN_VALUE},
+                        {"label": "Op Auto", "value": OP_AUTO_GAIN_VALUE},
                         {"label": "0 dB", "value": 0},
                         {"label": "0.9 dB", "value": 0.9},
                         {"label": "1.4 dB", "value": 1.4},
